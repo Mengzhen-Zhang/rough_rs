@@ -1,15 +1,25 @@
-use ndarray::{Array1, ArrayView1, s};
+use ndarray::{Array1, ArrayView1, Zip, s};
 use rayon::prelude::*;
-use std::sync::Arc;
-use crate::algebra::errors::RoughError;
+use std::{ops::{Add, Sub}, sync::Arc};
+use crate::algebra::{errors::RoughError, lie::{HallWord, generate_hall_basis}};
 
 /// Metadata for the tensor space to avoid recalculating offsets and sizes
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct Context {
     pub width: usize,
     pub depth: usize,
     offsets: Vec<usize>,
     total_size: usize,
+    /// Pre-computed Hall Basis for Lie Algebra operations
+    pub lie_basis: Arc<Vec<HallWord>>,
+}
+
+impl Eq for Context {}
+
+impl PartialEq for Context {
+    fn eq(&self, other: &Self) -> bool {
+        self.width == other.width && self.depth == other.depth && self.offsets == other.offsets && self.total_size == other.total_size && self.lie_basis == other.lie_basis
+    }
 }
 
 impl Context {
@@ -28,11 +38,15 @@ impl Context {
                 .ok_or(RoughError::DepthOverflow)?;
         }
 
+        // Generate the basis once here
+        let basis = generate_hall_basis(width, depth);
+
         Ok(Self {
             width,
             depth,
             offsets,
             total_size: current_offset,
+            lie_basis: Arc::new(basis),
         })
     }
 
