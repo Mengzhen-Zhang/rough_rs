@@ -6,4 +6,4 @@ pub mod ops;			// Algebraic ops: Shuffle, Adjoint, Antipode
 pub use errors::RoughError;
 pub use tensor::{Context, TruncatedTensor};
 pub use ops::SignatureOps;
-pub use lie::{LieElement, HallWord};
+pub use lie::{LieElement};

@@ -1,7 +1,7 @@
 use ndarray::{Array1, ArrayView1, Zip, s};
 use rayon::prelude::*;
 use std::{ops::{Add, Sub}, sync::Arc};
-use crate::algebra::{errors::RoughError, lie::{HallWord, generate_hall_basis}};
+use crate::algebra::{errors::RoughError, lie::{HallBasis, generate_hall_basis}};
 
 /// Metadata for the tensor space to avoid recalculating offsets and sizes
 #[derive(Debug, Clone)]
@@ -11,16 +11,34 @@ pub struct Context {
     offsets: Vec<usize>,
     total_size: usize,
     /// Pre-computed Hall Basis for Lie Algebra operations
-    pub lie_basis: Arc<Vec<HallWord>>,
+    pub lie_basis: Arc<HallBasis>,
 }
-
-impl Eq for Context {}
 
 impl PartialEq for Context {
     fn eq(&self, other: &Self) -> bool {
-        self.width == other.width && self.depth == other.depth && self.offsets == other.offsets && self.total_size == other.total_size && self.lie_basis == other.lie_basis
+        // 1. Fast cheap checks
+        if self.width != other.width 
+            || self.depth != other.depth 
+            || self.total_size != other.total_size 
+        {
+            return false;
+        }
+
+        // 2. Optimization: Check if they point to the EXACT same memory.
+        // This makes comparing cloned Contexts O(1).
+        if Arc::ptr_eq(&self.lie_basis, &other.lie_basis) {
+            return true;
+        }
+
+        // 3. Fallback: Structural check
+        // Only necessary if we have two different Context objects that happen 
+        // to define the same math space.
+        self.offsets == other.offsets && self.lie_basis == other.lie_basis
     }
 }
+
+// Good practice to implement Eq since Context represents a mathematical space
+impl Eq for Context {}
 
 impl Context {
     /// Creates a new context with checked arithmetic to prevent overflow
