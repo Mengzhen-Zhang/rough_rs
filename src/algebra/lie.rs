@@ -2,15 +2,16 @@ use std::sync::Arc;
 use ndarray::Array1;
 use crate::algebra::tensor::{Context, TruncatedTensor};
 use crate::algebra::errors::RoughError;
+use serde::{Serialize, Deserialize};
 
 /// A lightweight handle to a node in the Hall Basis arena.
 /// Using u32 (4 bytes) instead of Box (8 bytes) significantly improves cache locality.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct HallId(pub u32);
 
 /// The flat representation of a Hall Basis element.
 /// No recursive Boxes here—just indices pointing back into the arena.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum HallNode {
     /// A generator letter (e.g., dimension index 0, 1, 2...)
     Letter(usize),
@@ -24,7 +25,7 @@ pub enum HallNode {
 
 /// The Arena container that owns all Hall Basis elements.
 /// This single struct manages the memory for the entire basis.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HallBasis {
     /// Contiguous storage for all nodes. 
     /// The index in this vector corresponds to the `HallId`.

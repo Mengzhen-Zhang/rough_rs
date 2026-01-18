@@ -2,6 +2,7 @@ use ndarray::{Array1, ArrayView1, Zip, s};
 use rayon::prelude::*;
 use std::{ops::{Add, Sub}, sync::Arc};
 use crate::algebra::{errors::RoughError, lie::{HallBasis, generate_hall_basis}};
+use serde::{Serialize, Deserialize};
 
 /// Metadata for the tensor space to avoid recalculating offsets and sizes
 #[derive(Debug, Clone)]
