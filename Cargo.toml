@@ -7,7 +7,9 @@ edition = "2024"
 ndarray = "0.17.1"
 ndarray-linalg = { version = "0.18.0", features = ["openblas-system"] }
 # openblas-src = { version = "0.10", features = ["system"] }
-num-traits = "0.2.19"
 rayon = "1.11.0"
 thiserror = "2.0.17"
 serde = { version = "1.0", features = ["derive"] }
+faer = { version = "0.23.2", features = ["serde"] }
+faer-traits = "0.23.2"
+num-traits = "0.2.19"

@@ -1,5 +1,6 @@
 use std::sync::Arc;
-use ndarray::Array1;
+use faer::{Mat, Par, Accum};
+// use ndarray::Array1;
 use crate::algebra::tensor::{Context, TruncatedTensor};
 use crate::algebra::errors::RoughError;
 use serde::{Serialize, Deserialize};
@@ -64,20 +65,30 @@ impl HallBasis {
         self.nodes.len()
     }
 
-    /// Converts a specific Hall Basis element into a Tensor in the UEA.
-    /// Performs the expansion: [A, B] = A*B - B*A recursively.
+    /// Debug helper to print the bracket structure (e.g., "[1, [1, 2]]")
+    pub fn to_string(&self, id: HallId) -> String {
+        match self.get(id) {
+            HallNode::Letter(i) => format!("{}", i + 1), // 1-based indexing for display
+            HallNode::Bracket { left, right, .. } => {
+                format!("[{}, {}]", self.to_string(*left), self.to_string(*right))
+            }
+        }
+    }
+}
+
+impl HallBasis {
+    /// Converts a Hall Basis element into a Tensor.
+    /// Expansion: [A, B] = A*B - B*A
     pub fn to_tensor<S>(&self, id: HallId, ctx: &Arc<Context>) -> Result<TruncatedTensor<S>, RoughError>
     where 
-        S: ndarray::LinalgScalar + Default + Copy + Send + Sync + From<f64> 
+        S: faer_traits::RealField + Copy + Send + Sync + From<f64> 
     {
         match self.get(id) {
             HallNode::Letter(i) => {
                 let mut t = TruncatedTensor::new_zero(ctx.clone());
-                // Note: Ensure `ctx` logic aligns with this. Usually level 1 starts after scalar.
                 if let Ok((offset, _)) = ctx.get_level_range(1) {
-                     if let Some(val) = t.data.get_mut(offset + i) {
-                        *val = S::from(1.0);
-                    }
+                    // Modern faer index access: t.data[(row, col)]
+                    t.data[(offset + i, 0)] = S::from(1.0);
                 }
                 Ok(t)
             }
@@ -85,22 +96,38 @@ impl HallBasis {
                 let tl = self.to_tensor(*left, ctx)?;
                 let tr = self.to_tensor(*right, ctx)?;
                 
-                // [A, B] = A*B - B*A (Lie Bracket in the Tensor Algebra)
-                let lr = tl.try_multiply(&tr)?;
-                let rl = tr.try_multiply(&tl)?;
+                // 1. result = A * B
+                let mut result = tl.try_multiply(&tr)?; 
                 
-                // Assuming Sub trait is implemented for TruncatedTensor
-                Ok(lr - rl) 
-            }
-        }
-    }
+                // 2. Subtract B * A in-place using Accum::Add with a negative scale
+                // We recreate the logic of try_multiply here but with negative alpha
+                for k in 1..=ctx.depth {
+                    let (offset_k, size_k) = ctx.get_level_range(k)?;
+                    let mut target_level = result.data.as_mut().submatrix_mut(offset_k, 0, size_k, 1);
 
-    /// Debug helper to print the bracket structure (e.g., "[1, [1, 2]]")
-    pub fn to_string(&self, id: HallId) -> String {
-        match self.get(id) {
-            HallNode::Letter(i) => format!("{}", i + 1), // 1-based indexing for display
-            HallNode::Bracket { left, right, .. } => {
-                format!("[{}, {}]", self.to_string(*left), self.to_string(*right))
+                    for j in 0..=k {
+                        let lhs = tr.get_level(j)?;     // B_j
+                        let rhs = tl.get_level(k - j)?; // A_{k-j}
+
+			let rhs_len = rhs.nrows();
+
+			for i_idx in 0..lhs.nrows() {
+			    let l_val = lhs[(i_idx, 0)];
+			    if l_val == S::from(0.0) { continue; }
+			    
+			    let target_start = offset_k + i_idx * rhs_len;
+			    let mut target_slice = result.data.as_mut()
+				.submatrix_mut(target_start, 0, rhs_len, 1);
+			    
+			    // Vectorized subtraction: result = AB - BA
+			    faer::zip!(target_slice.as_mut(), rhs.as_ref())
+				.for_each(|faer::unzip!(dst, r)| {
+				    *dst = *dst - (l_val * *r);
+				});
+			}
+                    }
+                }
+                Ok(result)
             }
         }
     }
@@ -179,22 +206,19 @@ pub fn generate_hall_basis(width: usize, max_depth: usize) -> HallBasis {
 /// Now holds an Arc to the HallBasis arena.
 pub struct LieElement<S = f64> {
     pub context: Arc<Context>,
-    pub coefficients: Array1<S>,
+    pub coefficients: Mat<S>,
     /// The Basis is now the Arena itself. 
     /// The i-th coefficient corresponds to the node at `arena.nodes[i]`.
     pub basis: Arc<HallBasis>, 
 }
 
 impl<S> LieElement<S>
-where S: ndarray::LinalgScalar + Default + Copy + Send + Sync + From<f64>
+where S: faer_traits::RealField + Copy + Send + Sync + From<f64>
 {
     pub fn new_zero(context: Arc<Context>) -> Self {
-        // The dimension of the Lie Algebra is the total number of nodes in the Hall Basis
-        // (Assuming Context has been updated to hold `lie_basis: Arc<HallBasis>`)
         let dim = context.lie_basis.len();
-        
         Self {
-            coefficients: Array1::from_elem(dim, S::default()),
+            coefficients: Mat::zeros(dim, 1),
             basis: Arc::clone(&context.lie_basis), 
             context,
         }

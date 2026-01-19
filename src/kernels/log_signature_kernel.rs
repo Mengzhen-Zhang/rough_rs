@@ -1,13 +1,17 @@
-use ndarray::{Array1, Array2, Axis, s};
-// use ndarray_linalg::Dot; // Explicit BLAS-backed dot traits
+use faer::Mat;
 use rayon::prelude::*;
-use crate::algebra::errors::RoughError;
 
 #[derive(Debug)]
 pub struct LogSignatureKernel {
     pub sigma: f64,
     pub degree: usize,
     gamma: f64,
+}
+
+#[derive(Debug)]
+pub struct PathFeatures {
+    pub mat: Mat<f64>,
+    pub norms: Vec<f64>,
 }
 
 impl LogSignatureKernel {
@@ -19,80 +23,100 @@ impl LogSignatureKernel {
         }
     }
 
-    pub fn precompute_features(&self, path: &Array2<f64>) -> (Array2<f64>, Array1<f64>) {
-        let feats = self.extract_features_vectorized(path);
+    /// Extracts features and precomputes squared L2 norms for the RBF kernel.
+    pub fn precompute_features(&self, path: &Mat<f64>) -> PathFeatures {
+        let feats = self.extract_features_faer(path);
         
-        // Use ndarray-linalg's optimized Dot trait for row-wise norm calculation
-        // ||x||^2 is effectively row.dot(row)
-        let norms = feats.map_axis(Axis(1), |row| row.dot(&row));
-        
-        (feats, norms)
+        // Use faer's row-wise operations if preferred, but manual is fine
+        let norms = (0..feats.nrows()).map(|i| {
+            let row = feats.as_ref().submatrix(i, 0, 1, feats.ncols());
+            let mut sum_sq = 0.0;
+            for j in 0..feats.ncols() {
+                let val = row[(0, j)];
+                sum_sq += val * val;
+            }
+            sum_sq
+        }).collect();
+
+        PathFeatures { mat: feats, norms }
     }
 
-    fn extract_features_vectorized(&self, path: &Array2<f64>) -> Array2<f64> {
+    /// Extracts Level 1 (increments) and Level 2 (Lévy Areas) features.
+    fn extract_features_faer(&self, path: &Mat<f64>) -> Mat<f64> {
         let n = path.nrows();
         let d = path.ncols();
         let area_dim = if self.degree > 1 { (d * (d - 1)) / 2 } else { 0 };
-        let mut features = Array2::<f64>::zeros((n - 1, d + area_dim));
+        let mut features = Mat::<f64>::zeros(n - 1, d + area_dim);
 
-        let p_start = path.slice(s![0..n-1, ..]);
-        let p_end = path.slice(s![1..n, ..]);
-        let delta = &p_end - &p_start;
-
-        features.slice_mut(s![.., 0..d]).assign(&delta);
-
-        if self.degree > 1 {
-            let mut cursor = d;
+        for i in 0..n - 1 {
+            // Level 1: Standard Increments
             for j in 0..d {
-                for k in (j + 1)..d {
-                    let area_col = 0.5 * (&delta.column(j) * &p_start.column(k) 
-                                        - &delta.column(k) * &p_start.column(j));
-                    features.column_mut(cursor).assign(&area_col);
-                    cursor += 1;
+                features[(i, j)] = path[(i + 1, j)] - path[(i, j)];
+            }
+
+            // Level 2: Lévy Areas (Signed area between path dimensions)
+            if self.degree > 1 {
+                let mut cursor = d;
+                for j in 0..d {
+                    for k in (j + 1)..d {
+                        let dj = path[(i + 1, j)] - path[(i, j)];
+                        let dk = path[(i + 1, k)] - path[(i, k)];
+                        let pj = path[(i, j)];
+                        let pk = path[(i, k)];
+                        
+                        // Lévy Area formula: 0.5 * (Δj * pk - Δk * pj)
+                        features[(i, cursor)] = 0.5 * (dj * pk - dk * pj);
+                        cursor += 1;
+                    }
                 }
             }
         }
         features
     }
 
-    /// Parallelized RBF using OpenBLAS via ndarray-linalg
+    /// Optimized RBF Average: K(X, Y) = (1/NM) * Σ Σ exp(-||x_i - y_j||² / 2σ²)
     pub fn fast_rbf_average(
         &self, 
-        x: &Array2<f64>, x_norms: &Array1<f64>, 
-        y: &Array2<f64>, y_norms: &Array1<f64>
+        x: &PathFeatures, 
+        y: &PathFeatures
     ) -> f64 {
-        let n = x.nrows();
-        let m = y.nrows();
+        let n = x.mat.nrows();
+        let m = y.mat.nrows();
 
-        // ndarray-linalg ensures this .dot() hits cblas_dgemm directly
-        // Identity: ||x - y||^2 = ||x||^2 + ||y||^2 - 2xy'
-        let dot_products = x.dot(&y.t());
+        // Optimized GEMM: O(N*M*D)
+        let dot_products = &x.mat * y.mat.transpose();
 
-        // Process the exponential and summation in parallel across all cores
-        let total_sim: f64 = dot_products
-            .indexed_iter()
-            .par_bridge() 
-            .map(|((i, j), &dot_ij)| {
-                let dist_sq = x_norms[i] + y_norms[j] - 2.0 * dot_ij;
-                // High-performance exponential
-                (-dist_sq * self.gamma).exp()
-            })
-            .sum();
+        let total_sim: f64 = (0..n).into_par_iter().map(|i| {
+            let mut row_sum = 0.0;
+            let xi_norm = x.norms[i];
+            for j in 0..m {
+                let dist_sq = (xi_norm + y.norms[j] - 2.0 * dot_products[(i, j)]).max(0.0);
+                row_sum += (-dist_sq * self.gamma).exp();
+            }
+            row_sum
+        }).sum();
 
         total_sim / (n * m) as f64
     }
 
     pub fn compute_normalized_fast(
-        &self,
-        feat_x: &(Array2<f64>, Array1<f64>),
-        feat_y: &(Array2<f64>, Array1<f64>),
+	&self,
+	feat_x: &PathFeatures,
+	feat_y: &PathFeatures,
     ) -> f64 {
-        let k_xx = self.fast_rbf_average(&feat_x.0, &feat_x.1, &feat_x.0, &feat_x.1);
-        let k_yy = self.fast_rbf_average(&feat_y.0, &feat_y.1, &feat_y.0, &feat_y.1);
-        let k_xy = self.fast_rbf_average(&feat_x.0, &feat_x.1, &feat_y.0, &feat_y.1);
+	// K(X, X) and K(Y, Y) provide the self-similarity "length" 
+	// used to project the similarity into the [-1, 1] range.
+	let k_xx = self.fast_rbf_average(feat_x, feat_x);
+	let k_yy = self.fast_rbf_average(feat_y, feat_y);
+	let k_xy = self.fast_rbf_average(feat_x, feat_y);
 
-        let den = (k_xx * k_yy).sqrt();
-        if den < 1e-12 { return 0.0; }
-        (k_xy / den).clamp(-1.0, 1.0)
+	let den = (k_xx * k_yy).sqrt();
+	
+	// Check for zero-variance paths to avoid division by zero
+	if den < 1e-12 { 
+            return 0.0; 
+	}
+	
+	(k_xy / den).clamp(-1.0, 1.0)
     }
 }

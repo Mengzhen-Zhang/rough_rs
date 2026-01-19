@@ -1,6 +1,4 @@
-use std::ops::{Add, Sub};
-use ndarray::{Zip, s};
-use num_traits::Float;
+use faer::{unzip, zip};
 use crate::algebra::tensor::TruncatedTensor;
 use crate::algebra::errors::RoughError;
 
@@ -10,36 +8,36 @@ pub trait SignatureOps: Sized {
     fn antipode(&self) -> Self;
 }
 
-impl<S> SignatureOps for TruncatedTensor<S>
-where
-    S: ndarray::LinalgScalar + Default + Copy + Send + Sync + From<f64> + Float,
+impl SignatureOps for TruncatedTensor<f64>
 {
     fn exp(&self) -> Result<Self, RoughError> {
         let depth = self.context.depth;
-        let x_0 = self.data[0];
+        let x_0 = self.data[(0, 0)];
 
         let mut x_nil = self.clone();
-        if let Some(val) = x_nil.data.get_mut(0) {
-            *val = S::zero();
-        }
+        x_nil.data[(0, 0)] = 0.0;
 
         let mut result = Self::new_identity(self.context.clone());
         let mut current_term = Self::new_identity(self.context.clone());
 
         for k in 1..=depth {
-            let next_term = current_term.try_multiply(&x_nil)?;
-            current_term = next_term;
+            current_term = current_term.try_multiply(&x_nil)?;
             
-            let k_inv = <S as From<f64>>::from(1.0 / k as f64);
-            current_term.scale_assign(k_inv);
+            let k_inv = 1.0 / k as f64;
+            // Scaling in-place using the zip! pattern
+            zip!(current_term.data.as_mut()).for_each(|unzip!(x)| {
+                *x = *x * k_inv;
+            });
             
-            Zip::from(&mut result.data)
-                .and(&current_term.data)
-                .for_each(|r, &c| *r = *r + c);
+            result.add_scaled_assign(&current_term, 1.0);
         }
 
-        if x_0 != S::zero() {
-            result.scale_assign(x_0.exp());
+        // x_0.exp() comes from faer::ComplexField (inherited by RealField)
+        if x_0 != 0.0 {
+            let exp_val = x_0.exp();
+            zip!(result.data.as_mut()).for_each(|unzip!(x)| {
+                *x = *x * exp_val;
+            });
         }
 
         Ok(result)
@@ -47,17 +45,20 @@ where
 
     fn log(&self) -> Result<Self, RoughError> {
         let depth = self.context.depth;
-        let x_0 = self.data[0];
+        let x_0 = self.data[(0, 0)];
 
-        if x_0 <= S::zero() {
+        // RealField provides comparison and zero
+        if x_0 <= 0.0 {
             return Err(RoughError::InvalidIndex); 
         }
 
         let mut x_shifted = self.clone();
-        x_shifted.scale_assign(S::one() / x_0);
-        if let Some(val) = x_shifted.data.get_mut(0) {
-            *val = S::zero();
-        }
+        let inv_x0 = 1.0 / x_0;
+        
+        zip!(x_shifted.data.as_mut()).for_each(|unzip!(x)| {
+            *x = *x * inv_x0;
+        });
+        x_shifted.data[(0, 0)] = 0.0; 
 
         let mut result = Self::new_zero(self.context.clone());
         let mut current_power = Self::new_identity(self.context.clone());
@@ -66,207 +67,56 @@ where
             current_power = current_power.try_multiply(&x_shifted)?;
             
             let sign = if k % 2 == 0 { -1.0 } else { 1.0 };
-            let scale = <S as From<f64>>::from(sign / k as f64);
+            let scale = sign / k as f64;
             
-            Zip::from(&mut result.data)
-                .and(&current_power.data)
-                .for_each(|r, &c| *r = *r + (c * scale));
+            result.add_scaled_assign(&current_power, scale);
         }
 
-        if let Some(val) = result.data.get_mut(0) {
-            *val = *val + x_0.ln();
-        }
-
+        // x_0.ln() comes from faer::ComplexField
+        result.data[(0, 0)] = result.data[(0, 0)] + x_0.ln();
         Ok(result)
     }
 
-    /// Computes the Antipode: S(a_1 ⊗ ... ⊗ a_k) = (-1)^k (a_k ⊗ ... ⊗ a_1)
-    /// This corresponds to path reversal.
     fn antipode(&self) -> Self {
         let mut result = Self::new_zero(self.context.clone());
         let width = self.context.width;
 
         for k in 0..=self.context.depth {
             let (offset, size) = self.context.get_level_range(k).unwrap();
-            let source_level = self.data.slice(s![offset..offset + size]);
-            let mut target_level = result.data.slice_mut(s![offset..offset + size]);
+            let source_level = self.data.as_ref().submatrix(offset, 0, size, 1);
+            let mut target_level = result.data.as_mut().submatrix_mut(offset, 0, size, 1);
 
-            let sign = if k % 2 == 0 { 1.0 } else { -1.0 };
-            let scale = <S as From<f64>>::from(sign);
+            let scale = if k % 2 == 0 { 1.0 } else { -1.0 };
 
-            // Level 0 and 1 don't need word reversal, only sign scaling
-            if k <= 1 {
-                Zip::from(&mut target_level)
-                    .and(&source_level)
-                    .for_each(|t, &s| *t = s * scale);
-            } else {
-                // For k > 1, we must reverse the order of indices in the word
-                // source index (i1, i2... ik) -> target index (ik... i2, i1)
-                for idx in 0..size {
-                    let reversed_idx = reverse_word_index(idx, k, width);
-                    target_level[reversed_idx] = source_level[idx] * scale;
-                }
+            // We can iterate through the level and apply reversal + scaling
+            for idx in 0..size {
+                let reversed_idx = reverse_word_index(idx, k, width);
+                target_level[(reversed_idx, 0)] = source_level[(idx, 0)] * scale;
             }
         }
         result
     }
 }
 
-pub trait Shuffle: Sized {
-    fn shuffle(&self, other: &Self) -> Result<Self, RoughError>;
-}
-
-impl<S> Shuffle for TruncatedTensor<S>
-where
-    S: ndarray::LinalgScalar + Default + Copy + Send + Sync + From<f64> + Eq
-{
-    /// Computes the Shuffle Product (ш).
-    /// Uses the recursive definition: (au ш bv) = a(u ш bv) + b(au ш v)
-    fn shuffle(&self, other: &Self) -> Result<Self, RoughError> {
-        if self.context != other.context {
-            return Err(RoughError::DimensionMismatch {
-                expected: self.context.width,
-                found: other.context.width,
-            });
-        }
-
-        let mut result = Self::new_zero(self.context.clone());
-        let depth = self.context.depth;
-        let width = self.context.width;
-
-        // Level-by-level shuffle
-        for len_lhs in 0..=depth {
-            for len_rhs in 0..=(depth - len_lhs) {
-                let lhs_data = self.get_level(len_lhs)?;
-                let rhs_data = other.get_level(len_rhs)?;
-                
-                let target_len = len_lhs + len_rhs;
-                let (offset, _) = self.context.get_level_range(target_len)?;
-                
-                // We iterate over every possible word combination
-                for i in 0..lhs_data.len() {
-                    for j in 0..rhs_data.len() {
-                        let coeff = lhs_data[i] * rhs_data[j];
-                        if coeff == S::zero() { continue; }
-
-                        // Compute all shuffles of word i (len_lhs) and word j (len_rhs)
-                        // This is a combinatorial step.
-                        add_shuffles_to_tensor(
-                            i, len_lhs, 
-                            j, len_rhs, 
-                            coeff, 
-                            &mut result.data.slice_mut(s![offset..]), 
-                            width
-                        );
-                    }
-                }
-            }
-        }
-        Ok(result)
+/// Computes the index of the reversed word in O(length) time without allocations.
+pub fn reverse_word_index(index: usize, length: usize, width: usize) -> usize {
+    if length <= 1 {
+        return index;
     }
-}
 
-// --- Internal Helpers ---
-
-/// Reverses the index of a word in a flat array representation.
-/// E.g., for width 2, length 2: Word (0,1) index 1 -> Word (1,0) index 2
-fn reverse_word_index(mut index: usize, length: usize, width: usize) -> usize {
-    let mut reversed = 0;
-    let mut temp_idx = index;
-    let mut power = width.pow(length as u32 - 1);
-    let mut current_place = 1;
+    let mut old_idx = index;
+    let mut new_idx = 0;
+    let mut power_of_width = width.pow((length - 1) as u32);
+    let mut current_weight = 1;
 
     for _ in 0..length {
-        let digit = temp_idx / power;
-        reversed += digit * current_place;
-        temp_idx %= power;
-        power /= width;
-        current_place *= width;
-    }
-    reversed
-}
-
-/// Combinatorially adds the shuffle of two words to the target tensor slice
-fn add_shuffles_to_tensor<S>(
-    word_a: usize, len_a: usize,
-    word_b: usize, len_b: usize,
-    coeff: S,
-    target_slice: &mut ndarray::ArrayViewMut1<S>,
-    width: usize
-) where S: ndarray::LinalgScalar {
-    // We convert indices to digit-vectors (words)
-    let mut a = vec![0; len_a];
-    let mut temp_a = word_a;
-    for k in (0..len_a).rev() {
-        a[k] = temp_a % width;
-        temp_a /= width;
+        let digit = old_idx / power_of_width;
+        new_idx += digit * current_weight;
+        
+        old_idx %= power_of_width;
+        power_of_width /= width;
+        current_weight *= width;
     }
 
-    let mut b = vec![0; len_b];
-    let mut temp_b = word_b;
-    for k in (0..len_b).rev() {
-        b[k] = temp_b % width;
-        temp_b /= width;
-    }
-
-    // Recursive shuffle of the two sequences
-    fn recurse_shuffle<S>(
-        res: &mut Vec<usize>, 
-        a: &[usize], b: &[usize], 
-        coeff: S, 
-        target: &mut ndarray::ArrayViewMut1<S>, 
-        width: usize
-    ) where S: ndarray::LinalgScalar {
-        if a.is_empty() && b.is_empty() {
-            let mut final_idx = 0;
-	    for digit in res.iter().copied() {
-                final_idx = final_idx * width + digit;
-            }
-            target[final_idx] = target[final_idx] + coeff;
-            return;
-        }
-        if !a.is_empty() {
-            res.push(a[0]);
-            recurse_shuffle(res, &a[1..], b, coeff, target, width);
-            res.pop();
-        }
-        if !b.is_empty() {
-            res.push(b[0]);
-            recurse_shuffle(res, a, &b[1..], coeff, target, width);
-            res.pop();
-        }
-    }
-
-    let mut buffer = Vec::with_capacity(len_a + len_b);
-    recurse_shuffle(&mut buffer, &a, &b, coeff, target_slice, width);
-}
-
-// --- Standard Math Operator Overloads ---
-
-impl<S> Add for TruncatedTensor<S>
-where S: ndarray::LinalgScalar + Default + Copy + Send + Sync + From<f64>
-{
-    type Output = Self;
-    fn add(mut self, rhs: Self) -> Self::Output {
-        Zip::from(&mut self.data).and(&rhs.data).for_each(|a, &b| *a = *a + b);
-        self
-    }
-}
-
-impl<S> Sub for TruncatedTensor<S>
-where S: ndarray::LinalgScalar + Default + Copy + Send + Sync + From<f64>
-{
-    type Output = Self;
-    fn sub(mut self, rhs: Self) -> Self::Output {
-        Zip::from(&mut self.data).and(&rhs.data).for_each(|a, &b| *a = *a - b);
-        self
-    }
-}
-
-impl<S> TruncatedTensor<S> 
-where S: ndarray::LinalgScalar + Default + Copy + Send + Sync + From<f64>
-{
-    pub fn scale_assign(&mut self, rhs: S) {
-        Zip::from(&mut self.data).for_each(|x| *x = *x * rhs);
-    }
+    new_idx
 }

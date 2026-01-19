@@ -15,6 +15,10 @@ pub struct DyadicTree {
 }
 
 impl DyadicTree {
+    pub fn len(&self) -> usize {
+        self.num_leaves
+    }
+
     /// Builds the tree from any object implementing LiePath + Sync.
     /// `num_increments` defines the resolution of the leaf nodes.
     pub fn new<P: LiePath + Sync>(

@@ -1,8 +1,8 @@
-use ndarray::{Array1, ArrayView1, Zip, s};
+use faer::{Accum, Mat, MatRef, Par, unzip};
+// use ndarray::{Array1, ArrayView1, Zip, s};
 use rayon::prelude::*;
-use std::{ops::{Add, Sub}, sync::Arc};
+use std::sync::Arc;
 use crate::algebra::{errors::RoughError, lie::{HallBasis, generate_hall_basis}};
-use serde::{Serialize, Deserialize};
 
 /// Metadata for the tensor space to avoid recalculating offsets and sizes
 #[derive(Debug, Clone)]
@@ -42,37 +42,26 @@ impl PartialEq for Context {
 impl Eq for Context {}
 
 impl Context {
-    /// Creates a new context with checked arithmetic to prevent overflow
     pub fn try_new(width: usize, depth: usize) -> Result<Self, RoughError> {
         let mut offsets = Vec::with_capacity(depth + 1);
         let mut current_offset: usize = 0;
 
         for k in 0..=depth {
             offsets.push(current_offset);
-            
-            let level_size = width.checked_pow(k as u32)
-                .ok_or(RoughError::DepthOverflow)?;
-            
-            current_offset = current_offset.checked_add(level_size)
-                .ok_or(RoughError::DepthOverflow)?;
+            let level_size = width.checked_pow(k as u32).ok_or(RoughError::DepthOverflow)?;
+            current_offset = current_offset.checked_add(level_size).ok_or(RoughError::DepthOverflow)?;
         }
-
-        // Generate the basis once here
-        let basis = generate_hall_basis(width, depth);
 
         Ok(Self {
             width,
             depth,
             offsets,
             total_size: current_offset,
-            lie_basis: Arc::new(basis),
+            lie_basis: Arc::new(generate_hall_basis(width, depth)),
         })
     }
 
-    #[inline]
-    pub fn total_size(&self) -> usize {
-        self.total_size
-    }
+    #[inline] pub fn total_size(&self) -> usize { self.total_size }
 
     #[inline]
     pub fn get_level_range(&self, k: usize) -> Result<(usize, usize), RoughError> {
@@ -82,39 +71,37 @@ impl Context {
     }
 }
 
-/// A Truncated Tensor in T^(N)(V) stored as a contiguous flat array
+/// A Truncated Tensor stored as a faer Matrix (N x 1)
 #[derive(Clone)]
 pub struct TruncatedTensor<S = f64> {
     pub context: Arc<Context>,
-    pub data: Array1<S>,
+    pub data: Mat<S>, 
 }
 
 impl<S> TruncatedTensor<S> 
 where 
-    S: ndarray::LinalgScalar + Default + Copy + Send + Sync + From<f64> 
+    S: faer_traits::RealField + faer_traits::MulByRef  + Copy + Send + Sync + From<f64> 
 {
     pub fn new_zero(context: Arc<Context>) -> Self {
         let size = context.total_size();
         Self {
             context,
-            data: Array1::from_elem(size, S::default()),
+            data: Mat::zeros(size, 1),
         }
     }
 
     pub fn new_identity(context: Arc<Context>) -> Self {
         let mut tensor = Self::new_zero(context);
-        if let Some(val) = tensor.data.get_mut(0) {
-            *val = S::from(1.0);
-        }
+	tensor.data[(0, 0)] = S::from(1.0);
         tensor
     }
 
-    pub fn get_level(&self, k: usize) -> Result<ArrayView1<S>, RoughError> {
+    pub fn get_level(&self, k: usize) -> Result<MatRef<'_, S>, RoughError> {
         let (start, size) = self.context.get_level_range(k)?;
-        Ok(self.data.slice(s![start..start + size]))
+        // submatrix(row_start, col_start, nrows, ncols)
+        Ok(self.data.as_ref().submatrix(start, 0, size, 1))
     }
 
-    /// Chen's Identity: (A ⊗ B)_k = Σ_{j=0}^k A_j ⊗ B_{k-j}
     pub fn try_multiply(&self, other: &Self) -> Result<Self, RoughError> {
         if self.context != other.context {
             return Err(RoughError::DimensionMismatch {
@@ -127,55 +114,76 @@ where
         
         for k in 0..=self.context.depth {
             let (offset_k, size_k) = self.context.get_level_range(k)?;
-            
-            // We project the ndarray slice to a standard slice for optimized chunking
-            let mut target_view = result.data.slice_mut(s![offset_k..offset_k + size_k]);
-            let target_slice = target_view.as_slice_mut().ok_or(RoughError::InvalidIndex)?;
+            let mut target_level = result.data.as_mut().submatrix_mut(offset_k, 0, size_k, 1);
 
             for j in 0..=k {
                 let lhs = self.get_level(j)?;
                 let rhs = other.get_level(k - j)?;
-                
-                let lhs_slice = lhs.as_slice().ok_or(RoughError::InvalidIndex)?;
-                let rhs_slice = rhs.as_slice().ok_or(RoughError::InvalidIndex)?;
+		let rhs_len = rhs.nrows();
 
-                self.add_outer_product(lhs_slice, rhs_slice, target_slice);
+		for i_idx in 0..lhs.nrows() {
+                    let l_val = lhs[(i_idx, 0)];
+                    if l_val == S::from(0.0) { continue; }
+                    
+                    // HIGH PERFORMANCE:
+                    // We take a mutable slice of the target level and an immutable slice of the rhs.
+                    // faer's zip! macro will vectorize this addition.
+                    let target_start = offset_k + i_idx * rhs_len;
+                    let mut target_slice = result.data.as_mut().submatrix_mut(target_start, 0, rhs_len, 1);
+                    
+                    faer::zip!(target_slice.as_mut(), rhs.as_ref()).for_each(|unzip!(dst, r)| {
+			*dst = *dst + (l_val * *r);
+                    });
+		}
             }
         }
         Ok(result)
     }
 
-    /// Optimized AXPY-style outer product: target += lhs ⊗ rhs
-    fn add_outer_product(&self, lhs: &[S], rhs: &[S], target: &mut [S]) {
-        let rhs_len = rhs.len();
-        
-        // Switch to parallel execution for sufficiently large workloads
-        if lhs.len() * rhs_len < 1024 {
-            target.chunks_exact_mut(rhs_len)
-                .zip(lhs.iter())
-                .for_each(|(out_row, &l_val)| {
-                    // Loop vectorizer target
-                    for (out_val, &r_val) in out_row.iter_mut().zip(rhs.iter()) {
-                        *out_val = *out_val + (l_val * r_val);
-                    }
-                });
-        } else {
-            target.par_chunks_exact_mut(rhs_len)
-                .zip(lhs.par_iter())
-                .for_each(|(out_row, &l_val)| {
-                    for (out_val, &r_val) in out_row.iter_mut().zip(rhs.iter()) {
-                        *out_val = *out_val + (l_val * r_val);
-                    }
-                });
-        }
-    }
-
     pub fn add_scaled_assign(&mut self, other: &Self, scale: S) {
-        // Zip is highly optimized in ndarray for contiguous arrays
-        ndarray::Zip::from(&mut self.data)
-            .and(&other.data)
-            .for_each(|s_val, &o_val| {
-                *s_val = *s_val + (o_val * scale);
-            });
+        faer::zip!(self.data.as_mut(), other.data.as_ref())
+	    .for_each(|unzip!(s, o)| {
+		*s = *s +  *o * scale;
+        });
+    }
+}
+
+impl TruncatedTensor<f64> {
+    pub fn exp_linear(&self) -> Result<Self, RoughError> {
+        let mut result = Self::new_identity(self.context.clone());
+        let depth = self.context.depth;
+        let width = self.context.width;
+        
+        if depth >= 1 {
+            let (off, size) = self.context.get_level_range(1)?;
+            // We use submatrix_mut directly on the data
+            result.data.as_mut().submatrix_mut(off, 0, size, 1)
+                .copy_from(self.data.as_ref().submatrix(off, 0, size, 1));
+        }
+
+        let vec_increment = self.get_level(1)?;
+
+        for k in 2..=depth {
+            let (prev_off, prev_size) = self.context.get_level_range(k - 1)?;
+            let (target_off, target_size) = self.context.get_level_range(k)?;
+            
+            let k_inv = 1.0 / (k as f64);
+
+            // We borrow the whole data as mut once, then slice into it.
+            let mut data_mut = result.data.as_mut();
+            
+            for i in 0..prev_size {
+                // Read from the previous level
+                let val_prev = data_mut[(prev_off + i, 0)];
+                if val_prev == 0.0 { continue; }
+                
+                for j in 0..width {
+                    let val_inc = vec_increment[(j, 0)];
+                    // Write to the target level
+                    data_mut[(target_off + i * width + j, 0)] = val_prev * val_inc * k_inv;
+                }
+            }
+        }
+        Ok(result)
     }
 }
